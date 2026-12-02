@@ -35,6 +35,7 @@ from dataforge.curation.harbor import (
   LABEL,
   NOT_STARTED,
   Patience,
+  SetupNotStartedError,
   SIDECAR,
   Sidecar,
   TrialSetup,
@@ -885,6 +886,118 @@ def test_no_run_follows_an_interrupt(
     _ = signal.signal(signal.SIGUSR1, previous)
     for pid in alive(out):
       os.kill(pid, signal.SIGKILL)
+
+
+class FailingSetup:
+  """A setup that raises the next of its failures each time it is entered.
+
+  Once they are used up, it yields nothing to add.
+
+  Args:
+    *failures: What it raises, in order.
+  """
+
+  def __init__(self, *failures: BaseException) -> None:
+    self.failures: list[BaseException] = list(failures)
+    self.entered: int = 0
+
+  @contextmanager
+  def __call__(
+    self, task_dir: Path, agent: TrialAgent, limits: Limits, outdir: Path
+  ) -> Generator[TrialSetup]:
+    del task_dir, agent, limits, outdir
+    self.entered += 1
+    if self.failures:
+      raise self.failures.pop(0)
+    yield TrialSetup()
+
+
+def no_session() -> SetupNotStartedError:
+  return SetupNotStartedError(
+    "the trial's setup got no gateway session: model proxy exited with 3"
+  )
+
+
+def test_a_trial_whose_setup_did_not_start_is_run_again_from_its_setup(
+  tmp_path: Path, fakes: tuple[Path, Path]
+) -> None:
+  out = outdir(tmp_path)
+  setup = FailingSetup(no_session())
+  result = replace(runner(fakes), setup=setup).run(
+    task(tmp_path), "nop", Limits(2), out
+  )
+  assert result.exception is None
+  assert result.rewards == {"reward": 1.0}
+  assert setup.entered == 2
+  # The setup that failed left nothing to keep.
+  assert list(out.glob("not-started-*")) == []
+
+
+def test_a_setup_that_never_starts_is_run_again_once_and_then_raises(
+  tmp_path: Path, fakes: tuple[Path, Path]
+) -> None:
+  out = outdir(tmp_path)
+  setup = FailingSetup(*(no_session() for _ in range(harbor.RETRIES + 1)))
+  with pytest.raises(SetupNotStartedError, match=r"model proxy exited with 3$"):
+    _ = replace(runner(fakes), setup=setup).run(
+      task(tmp_path), "nop", Limits(2), out
+    )
+  assert setup.entered == 2
+  assert not (out / "fake.json").exists()
+  assert list(out.glob("not-started-*")) == []
+
+
+def test_no_run_follows_a_setup_that_did_not_start_once_the_time_is_up(
+  tmp_path: Path, fakes: tuple[Path, Path]
+) -> None:
+  setup = FailingSetup(no_session())
+  with pytest.raises(SetupNotStartedError):
+    _ = replace(runner(fakes), setup=setup, timeout=0.0).run(
+      task(tmp_path), "nop", Limits(2), outdir(tmp_path)
+    )
+  assert setup.entered == 1
+
+
+def test_the_runs_after_a_setup_that_did_not_start_count_towards_retries(
+  tmp_path: Path, fakes: tuple[Path, Path]
+) -> None:
+  # Run 1's setup fails, Harbor starts no trial on runs 2 and 3.
+  out = outdir(tmp_path)
+  setup = FailingSetup(no_session())
+  result = replace(not_started(fakes), setup=setup).run(
+    task(tmp_path), "nop", Limits(2), out
+  )
+  assert result.exception is not None
+  assert result.exception.startswith(
+    f"{NOT_STARTED}: Harbor did not start the trial (HarborError: harbor"
+    + " exited 3), on run 3 of at most 3;"
+  )
+  assert setup.entered == 3
+  assert [path.name for path in out.glob("not-started-*")] == ["not-started-2"]
+
+
+@pytest.mark.parametrize(
+  "failure",
+  [
+    RuntimeError("model proxy not listening after 120.0s"),
+    ValueError("no client named 'pi'"),
+    stopping.Stopped(),
+    KeyboardInterrupt(),
+    SystemExit(143),
+  ],
+  ids=lambda failure: type(failure).__name__,
+)
+def test_any_other_failure_of_the_setup_escapes_its_first_run(
+  tmp_path: Path, fakes: tuple[Path, Path], failure: BaseException
+) -> None:
+  out = outdir(tmp_path)
+  setup = FailingSetup(failure)
+  with pytest.raises(type(failure)):
+    _ = replace(runner(fakes), setup=setup).run(
+      task(tmp_path), "nop", Limits(2), out
+    )
+  assert setup.entered == 1
+  assert not (out / "fake.json").exists()
 
 
 def test_the_overlay_caps_the_task_container(
