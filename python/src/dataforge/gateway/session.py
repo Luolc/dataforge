@@ -91,6 +91,14 @@ NO_SESSION_RETRIES = 2
 NO_SESSION_REST_S = (5.0, 20.0)
 
 
+class NoSessionError(RuntimeError):
+  """The launcher got no session (`NO_SESSION`) on its last start.
+
+  It exited with `LAUNCHER_FAILURE` before the proxy listened, once it started
+  again `NO_SESSION_RETRIES` times.
+  """
+
+
 def read_config(path: Path) -> dict[str, str]:
   """Read a file of the claude shim's format.
 
@@ -203,9 +211,10 @@ def serve(
     QuotaError: The gateway refused the session for its quota outside
       `pausing`; the pause stopped; or the block's calls were paused `CUT_S`
       or longer and the pause is still under way as it ends.
-    RuntimeError: The proxy stopped before it listened (when the launcher got
-      no session, once it started again `NO_SESSION_RETRIES` times), did not
-      listen in time, or left a process behind.
+    NoSessionError: The launcher got no session, once it started again
+      `NO_SESSION_RETRIES` times; a RuntimeError.
+    RuntimeError: The proxy stopped before it listened, did not listen in
+      time, or left a process behind.
   """  # noqa: DOC502
   slots = channel_slots(channel)
   slot = None if slots is None else slots.take()
@@ -301,7 +310,8 @@ class _Launch:
         continue
       refusal = stderr.refusal if failed else None
       if refusal is None:
-        raise RuntimeError(f"model proxy exited with {process.returncode}")
+        error = NoSessionError if failed and stderr.no_session else RuntimeError
+        raise error(f"model proxy exited with {process.returncode}")
       if self.pause is None:
         raise QuotaError(refusal)
       if not self.pause.refused(refusal):

@@ -65,7 +65,11 @@ from dataforge.curation.graph import (
   GraphState,
   mermaid,
 )
-from dataforge.curation.harbor import HarborRunner, TrialSetup
+from dataforge.curation.harbor import (
+  HarborRunner,
+  SetupNotStartedError,
+  TrialSetup,
+)
 from dataforge.curation.loader import load, SpecError
 from dataforge.curation.rubric import Review
 from dataforge.curation.states import (
@@ -129,6 +133,7 @@ __all__ = [
   "RubricState",
   "ScriptSpec",
   "ScriptState",
+  "SetupNotStartedError",
   "Source",
   "SpecError",
   "Staged",

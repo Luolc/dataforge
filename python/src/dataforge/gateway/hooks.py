@@ -17,7 +17,7 @@ import time
 
 from dataforge import stopping
 from dataforge.curation.actions import Docker, Limits, Mount, TrialAgent
-from dataforge.curation.harbor import TrialSetup
+from dataforge.curation.harbor import SetupNotStartedError, TrialSetup
 from dataforge.gateway.channels import Channel
 from dataforge.gateway.clients import (
   CLAUDE_CODE,
@@ -29,7 +29,7 @@ from dataforge.gateway.clients import (
   PI,
   unpack,
 )
-from dataforge.gateway.session import serve
+from dataforge.gateway.session import NoSessionError, serve
 from dataforge.gateway.spend import Price, Spend
 
 # How often a serve that waits for another to end looks again.
@@ -119,7 +119,10 @@ def trial_setup(
   and yields the socket, the forwarder and the client to mount, the channel's
   env with the client's version, and an overlay that gives `main` no network
   and a command that starts the forwarder and sleeps, so that the task's image
-  needs `python3`. Any other trial gets nothing.
+  needs `python3`. Any other trial gets nothing. When the launcher got no
+  session (`NoSessionError`), the setup raises `SetupNotStartedError`, so that
+  `HarborRunner` runs the trial again; any other failure of `serve` escapes as
+  it is.
 
   Args:
     spend: Each trial session's cap, or None.
@@ -146,17 +149,24 @@ def trial_setup(
       raise ValueError(f"no client named {name!r}")
     client = chosen[name]
     client_mounts = mounts(client, command, own_dir())
-    # A socket's path has at most 107 bytes, which a trial's directory may
-    # pass.
-    with (
-      tempfile.TemporaryDirectory(prefix="dataforge-gw-") as short,
-      serve(
+    with contextlib.ExitStack() as stack:
+      # A socket's path has at most 107 bytes, which a trial's directory may
+      # pass.
+      short = stack.enter_context(
+        tempfile.TemporaryDirectory(prefix="dataforge-gw-")
+      )
+      served = serve(
         channel,
         _socket_dir(Path(short)) / "model.sock",
         spend=spend,
         ledger=ledger,
-      ) as socket,
-    ):
+      )
+      try:
+        socket = stack.enter_context(served)
+      except NoSessionError as error:
+        raise SetupNotStartedError(
+          f"the trial's setup got no gateway session: {error}"
+        ) from error
       overlay = Path(short) / "overlay.json"
       _ = overlay.write_text(json.dumps(OVERLAY, indent=2))
       yield TrialSetup(

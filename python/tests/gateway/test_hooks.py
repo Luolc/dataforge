@@ -26,6 +26,7 @@ from dataforge.curation import (
   Docker,
   Limits,
   load,
+  SetupNotStartedError,
 )
 from dataforge.gateway import (
   bindings,
@@ -34,11 +35,12 @@ from dataforge.gateway import (
   Client,
   CODEX_ENV,
   hooks,
+  session,
   Spend,
   start_forwarder,
   trial_setup,
 )
-from dataforge.gateway.session import holders
+from dataforge.gateway.session import holders, NO_SESSION, NoSessionError
 from dataforge.runtime.claude import Runner
 from tests.gateway.fakes import (
   call,
@@ -47,12 +49,15 @@ from tests.gateway.fakes import (
   file,
   Launcher,
   package,
+  QUOTA,
   tarball,
   upstream,
   wait_for,
 )
 
 type Serve = Callable[..., Callable[[], AbstractContextManager[object]]]
+# The launcher's line when its request for a session timed out.
+NO_SESSION_LINE = f"{NO_SESSION}: session socket unavailable: timeout"
 ROUTE = {
   Channel.CLAUDE: "/v1/messages",
   Channel.CODEX: "/backend-api/codex/responses",
@@ -179,6 +184,56 @@ def test_any_other_trial_gets_nothing(
       (),
     )
   assert launcher.launches() == []
+
+
+def test_a_trial_whose_launcher_got_no_session_did_not_start(
+  launcher: Launcher, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+  monkeypatch.setattr(hooks, "own_dir", lambda: tmp_path / "own")
+  monkeypatch.setattr(session, "NO_SESSION_REST_S", (0.1, 0.1))
+  launcher.write("http://127.0.0.1:9", refuse=3, line=NO_SESSION_LINE)
+  setup = trial_setup(clients={"claude-code": executable(tmp_path)})
+  agent = {"import_path": "dataforge.gateway.harbor:ClaudeCode"}
+  with (
+    pytest.raises(
+      SetupNotStartedError,
+      match=r"^the trial's setup got no gateway session: model proxy exited"
+      + r" with 3$",
+    ) as raised,
+    setup(tmp_path, agent, Limits(memory_gb=1), tmp_path),
+  ):
+    pass
+  assert isinstance(raised.value.__cause__, NoSessionError)
+  assert len(launcher.launches()) == 3
+
+
+@pytest.mark.parametrize(
+  ("line", "code"),
+  [
+    (NO_SESSION_LINE, 1),
+    ("redcoast-client: no session", 3),
+    ("redcoast: machine m is at its limit of 16 sessions", 3),
+    (QUOTA, 3),
+  ],
+)
+def test_any_other_failure_of_the_launcher_fails_the_trials_setup_as_it_is(
+  launcher: Launcher,
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+  line: str,
+  code: int,
+):
+  monkeypatch.setattr(hooks, "own_dir", lambda: tmp_path / "own")
+  launcher.write("http://127.0.0.1:9", refuse=1, line=line, code=code)
+  setup = trial_setup(clients={"claude-code": executable(tmp_path)})
+  agent = {"import_path": "dataforge.gateway.harbor:ClaudeCode"}
+  with (
+    pytest.raises(RuntimeError) as raised,
+    setup(tmp_path, agent, Limits(memory_gb=1), tmp_path),
+  ):
+    pass
+  assert not isinstance(raised.value, SetupNotStartedError)
+  assert len(launcher.launches()) == 1
 
 
 def test_the_codex_placeholder_carries_the_account_pi_reads():

@@ -38,6 +38,7 @@ from dataforge.gateway import (
   sessions,
   trial_setup,
 )
+from dataforge.gateway.session import NoSessionError
 from dataforge.leases import Lease
 from tests.gateway.fakes import (
   call,
@@ -323,11 +324,14 @@ def test_other_failures_of_the_launcher_are_errors(
   launcher.write("http://127.0.0.1:9", refuse=1, line=line, code=code)
   with pausing(Backoff(start_s=0.5)) as pauses:
     with (
-      pytest.raises(RuntimeError, match=f"model proxy exited with {code}$"),
+      pytest.raises(
+        RuntimeError, match=f"model proxy exited with {code}$"
+      ) as raised,
       serve(Channel.CLAUDE, socket_dir / "model.sock"),
     ):
       pass
     assert pauses[Channel.CLAUDE].remaining() <= 0
+  assert not isinstance(raised.value, NoSessionError)
   assert len(launcher.launches()) == 1
 
 
@@ -545,7 +549,7 @@ def test_a_launcher_that_got_no_session_starts_again_at_most_twice(
   with (
     contextlib.nullcontext()
     if listens
-    else pytest.raises(RuntimeError, match=r"model proxy exited with 3$"),
+    else pytest.raises(NoSessionError, match=r"model proxy exited with 3$"),
     serve(Channel.CLAUDE, socket_dir / "model.sock"),
   ):
     pass

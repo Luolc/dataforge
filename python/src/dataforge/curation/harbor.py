@@ -51,6 +51,11 @@ follows it. A trial that still did not start gives an exception that starts with
 `HarborNotStarted:` and holds the end of the last `harbor.log`, with the values
 of the trial's env (HIDE_MIN characters or more) replaced by `***`.
 
+A setup that raises SetupNotStartedError has not started the trial either, and
+run runs the trial again in the same way, from its setup on, but after such a
+setup at most SETUP_RETRIES times; when the setup still fails, run raises its
+last SetupNotStartedError. Any other exception of the setup escapes run at once.
+
 Harbor's own Docker environment probes, with a timeout of 30 s, whether the
 Docker host can deny a container the network, and fails each task that asks for
 no network when the probe does not answer in time; `environment` set to
@@ -194,6 +199,10 @@ DOCKER_ENVIRONMENT = "dataforge.curation.harbor_env:DockerEnvironment"
 TMPFS_MB = 2048
 # How many more times a trial Harbor did not start is run.
 RETRIES = 2
+# How many of those runs may follow a setup that raised SetupNotStartedError: a
+# setup that tries again on its own before it raises, as the gateway's does,
+# makes each of them cost all its tries again.
+SETUP_RETRIES = 1
 # The most lines, and bytes, of harbor.log that a trial Harbor did not start
 # gives in its exception.
 LOG_LINES = 20
@@ -347,6 +356,15 @@ class Sidecar:
     return self.memory_mb / 1024
 
 
+class SetupNotStartedError(RuntimeError):
+  """A trial's setup failed before anything of the trial ran.
+
+  A `setup` raises it as it is entered, before it yields, when it failed in a
+  way that may pass, such as getting no session from a model gateway; run then
+  runs the trial again from its setup on, as one Harbor did not start.
+  """
+
+
 @dataclass(frozen=True)
 class TrialSetup:
   """What a dataset adds to one trial, on top of the runner's own.
@@ -415,7 +433,7 @@ class HarborRunner:
       from the pool, as run does. A container of its own that mounts from
       under the output directory is removed with the trial's, before the
       context exits. A trial that Harbor runs again, as it did not start,
-      enters it again.
+      enters it again, and so does one whose setup raised SetupNotStartedError.
     docker: The docker command that reads the task's compose file and that the
       cleanup runs; when docker fails during the cleanup, run raises, since it
       cannot tell what is left.
@@ -499,21 +517,40 @@ class HarborRunner:
       stopping.Stopped: The stop of the call this thread runs is set; a run
         then starts nothing, or stops Harbor and cleans up within the stop's
         budget, and no run follows it.
-    """  # noqa: DOC502
+      SetupNotStartedError: The setup raised it on the last run, the runs being
+        used up, SETUP_RETRIES of them after it, or the time.
+    """  # noqa: DOC503
     deadline = time.monotonic() + self.timeout
     resumed = _resumed(agent)
     args = _agent_args(agent, resumed)
     number = 1
+    setup_retries = 0
     while True:
-      result = self._set_up_and_run(
-        task_dir, agent, limits, outdir, deadline, number, args
-      )
-      if number > RETRIES or _started(outdir) or time.monotonic() >= deadline:
-        return result if resumed is None else resumed.record(outdir, result)
-      kept = outdir / f"not-started-{number}"
-      kept.mkdir()
-      for name in ("harbor.log", "job", "overlay.json"):
-        if os.path.lexists(outdir / name):
+      try:
+        result = self._set_up_and_run(
+          task_dir, agent, limits, outdir, deadline, number, args
+        )
+      except SetupNotStartedError:
+        if (
+          number > RETRIES
+          or setup_retries >= SETUP_RETRIES
+          or _started(outdir)
+          or time.monotonic() >= deadline
+        ):
+          raise
+        setup_retries += 1
+      else:
+        if number > RETRIES or _started(outdir) or time.monotonic() >= deadline:
+          return result if resumed is None else resumed.record(outdir, result)
+      left = [
+        name
+        for name in ("harbor.log", "job", "overlay.json")
+        if os.path.lexists(outdir / name)
+      ]
+      if left:
+        kept = outdir / f"not-started-{number}"
+        kept.mkdir()
+        for name in left:
           _ = (outdir / name).rename(kept / name)
       number += 1
 
