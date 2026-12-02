@@ -157,19 +157,24 @@ def serving(server: Any) -> threading.Thread:
 
 
 # The launcher's part, as redcoast-client plays it: it writes each launch to
-# the log, refuses the first `refuse` launches by printing `line` and exiting
-# with `code`, and then runs its client with the session in its environment,
-# in its own process. With `straggler`, it first starts a process that names
-# the socket on its command line and ignores SIGTERM; with `deaf`, it ignores
-# SIGTERM itself and runs its client as a child.
+# the log, takes `issue` seconds to get its session, writing when it began and
+# ended to the issued log, refuses the first `refuse` launches by printing
+# `line` and exiting with `code`, and then runs its client with the session in
+# its environment, in its own process. With `straggler`, it first starts a
+# process that names the socket on its command line and ignores SIGTERM; with
+# `deaf`, it ignores SIGTERM itself and runs its client as a child.
 LAUNCHER = """\
 #!{python}
 import json, os, pathlib, signal, subprocess, sys, time
 cfg = json.loads({cfg!r})
 log = pathlib.Path(cfg["log"])
+at = time.time()
 with log.open("a") as f:
     f.write(json.dumps({{"argv": sys.argv, "env": dict(os.environ),
-                        "at": time.time()}}) + "\\n")
+                        "at": at}}) + "\\n")
+time.sleep(cfg["issue"])
+with open(cfg["issued"], "a") as f:
+    f.write(json.dumps([at, time.time()]) + "\\n")
 if len(log.read_text().splitlines()) <= cfg["refuse"]:
     sys.stderr.write(cfg["line"] + "\\n")
     sys.exit(cfg["code"])
@@ -218,6 +223,7 @@ class Launcher:
     self.root = root
     self.path = root / "redcoast-client"
     self.log = root / "launches.jsonl"
+    self.issued_log = root / "issued.jsonl"
     config = root / "config"
     config.mkdir()
     shim = [
@@ -244,6 +250,7 @@ class Launcher:
     code: int = 3,
     straggler: bool = False,
     deaf: bool = False,
+    issue: float = 0.0,
   ) -> None:
     """Write the launcher.
 
@@ -254,9 +261,12 @@ class Launcher:
       code: Its exit status when it refuses.
       straggler: Whether it leaves a process behind.
       deaf: Whether it ignores SIGTERM.
+      issue: How long it takes to get its session, in seconds.
     """
     cfg = {
       "log": str(self.log),
+      "issued": str(self.issued_log),
+      "issue": issue,
       "upstream": upstream,
       "token": TOKEN,
       "pi_dir": str(self.root / "pi"),
@@ -280,6 +290,26 @@ class Launcher:
     if not self.log.exists():
       return []
     return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+  def issuing_at_most(self) -> int:
+    """Return the most launches that were getting their session at once.
+
+    Returns:
+      The most, counted from when each launch began to when it got its
+      session or its refusal.
+    """
+    spans = [
+      json.loads(line) for line in self.issued_log.read_text().splitlines()
+    ]
+    # An end sorts before a beginning at the same time: the two do not meet.
+    edges = sorted(
+      [(begin, 1) for begin, _ in spans] + [(end, -1) for _, end in spans]
+    )
+    most = now = 0
+    for _, step in edges:
+      now += step
+      most = max(most, now)
+    return most
 
 
 def alive(pid: int) -> bool:

@@ -11,6 +11,7 @@ process's slot is given back.
 import contextlib
 import fcntl
 from http.server import BaseHTTPRequestHandler
+import itertools
 import json
 from pathlib import Path
 import subprocess
@@ -33,6 +34,7 @@ from dataforge.gateway import (
   proxy,
   QuotaError,
   serve,
+  session,
   sessions,
   trial_setup,
 )
@@ -48,6 +50,13 @@ from tests.gateway.fakes import (
 )
 from tests.processes import holding, kill
 
+NO_SESSION = " ".join(
+  [
+    "redcoast-client: no session from the gateway: session socket unavailable:",
+    'Post "http://session/sessions": context deadline exceeded',
+    "(Client.Timeout exceeded while awaiting headers)",
+  ]
+)
 ROUTE = {
   Channel.CLAUDE: "/v1/messages",
   Channel.CODEX: "/backend-api/codex/responses",
@@ -301,6 +310,11 @@ def test_a_quota_refusal_outside_pausing_fails_the_trials_setup(
     ("redcoast: machine m is at its limit of 16 sessions", 3),
     (QUOTA, 1),
     ("redcoast-client: no session", 3),
+    (NO_SESSION, 1),
+    # A newer launcher's line before it tries again itself, and its exit on a
+    # signal that came before its client started.
+    ("redcoast-client: read session response: EOF; trying again in 1.4s", 3),
+    ("redcoast-client: terminated received before claude started", 143),
   ],
 )
 def test_other_failures_of_the_launcher_are_errors(
@@ -507,6 +521,143 @@ def test_sessions_count_every_processs_until_it_is_killed():
     kill(first)
     assert taken.wait(10)
     got[0].release()
+
+
+@pytest.mark.parametrize(
+  "line",
+  [
+    NO_SESSION,
+    # Only the start of the line counts, not the launcher's error after it.
+    "redcoast-client: no session from the gateway: another error",
+  ],
+)
+@pytest.mark.parametrize(("refuse", "listens"), [(2, True), (3, False)])
+def test_a_launcher_that_got_no_session_starts_again_at_most_twice(
+  launcher: Launcher,
+  socket_dir: Path,
+  monkeypatch: pytest.MonkeyPatch,
+  line: str,
+  refuse: int,
+  listens: bool,
+):
+  monkeypatch.setattr(session, "NO_SESSION_REST_S", (0.2, 0.2))
+  launcher.write("http://127.0.0.1:9", refuse=refuse, line=line)
+  with (
+    contextlib.nullcontext()
+    if listens
+    else pytest.raises(RuntimeError, match=r"model proxy exited with 3$"),
+    serve(Channel.CLAUDE, socket_dir / "model.sock"),
+  ):
+    pass
+  times = [cast(float, launch["at"]) for launch in launcher.launches()]
+  assert len(times) == 3
+  assert all(later - at >= 0.2 for at, later in itertools.pairwise(times))
+
+
+def test_a_rest_before_starting_again_ends_once_the_stop_of_its_call_is_set(
+  launcher: Launcher, socket_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+  monkeypatch.setattr(session, "NO_SESSION_REST_S", (60.0, 60.0))
+  launcher.write("http://127.0.0.1:9", refuse=1, line=NO_SESSION)
+  stop = stopping.Stop()
+
+  def run() -> None:
+    with serve(Channel.CLAUDE, socket_dir / "model.sock"):
+      pass
+
+  timer = threading.Timer(2, stop.set)
+  timer.start()
+  started = time.monotonic()
+  with pytest.raises(stopping.Stopped):
+    stopping.under(stop, run)()
+  assert time.monotonic() - started < 15
+  assert len(launcher.launches()) == 1
+
+
+ISSUING = """
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import sys
+from dataforge.gateway import Channel, serve, session, sessions
+session.LAUNCHER, session.CONFIG_DIR = Path(sys.argv[1]), Path(sys.argv[2])
+def start(n):
+  with serve(Channel.CLAUDE, Path(sys.argv[3]) / str(n) / "model.sock"):
+    pass
+with sessions(100, issuing=2):
+  print("held", flush=True)
+  sys.stdin.readline()
+  with ThreadPoolExecutor() as pool:
+    list(pool.map(start, range(2)))
+"""
+
+
+def test_at_most_issuing_launchers_of_the_machine_get_a_session_at_once(
+  launcher: Launcher, socket_dir: Path
+):
+  # This process and another start two proxies each at once; inside
+  # `sessions(issuing=2)`, two launchers of the four ask for their session at
+  # a time, and every proxy listens, each from its first launch.
+  launcher.write("http://127.0.0.1:9", issue=1)
+  config = launcher.root / "config"
+  args = [str(launcher.path), str(config), str(socket_dir / "other")]
+
+  up: list[int] = []
+
+  def start(n: int) -> None:
+    with serve(Channel.CLAUDE, socket_dir / str(n) / "model.sock"):
+      up.append(n)
+
+  # Daemon threads, joined with a timeout, so that a slot never given back
+  # fails the test instead of hanging it.
+  threads = [
+    threading.Thread(target=start, args=(n,), daemon=True) for n in range(2)
+  ]
+  with sessions(100, issuing=2), holding(ISSUING, *args) as other:
+    assert other.stdin is not None
+    _ = other.stdin.write("go\n")
+    other.stdin.flush()
+    for thread in threads:
+      thread.start()
+    for thread in threads:
+      thread.join(30)
+    other.stdin.close()
+    assert other.wait(60) == 0
+  assert sorted(up) == [0, 1]
+  assert len(launcher.launches()) == 4
+  assert launcher.issuing_at_most() == 2
+
+
+def test_a_start_that_raised_gives_its_issuing_slot_back(
+  launcher: Launcher, socket_dir: Path
+):
+  launcher.write("http://127.0.0.1:9", issue=5)
+  with sessions(100, issuing=1):
+    with (
+      pytest.raises(RuntimeError, match="not listening"),
+      serve(Channel.CLAUDE, socket_dir / "model.sock", timeout=1),
+    ):
+      pass
+    slots = pause.issuing_slots(Channel.CLAUDE)
+    assert slots is not None
+    assert slots.leases.held() == []
+
+
+@pytest.mark.usefixtures("launcher")
+def test_a_session_held_takes_no_slot_of_those_being_issued(socket_dir: Path):
+  up = threading.Event()
+
+  def start() -> None:
+    with serve(Channel.CLAUDE, socket_dir / "second" / "model.sock"):
+      up.set()
+
+  with (
+    sessions(100, issuing=1),
+    serve(Channel.CLAUDE, socket_dir / "first" / "model.sock"),
+  ):
+    thread = threading.Thread(target=start, daemon=True)
+    thread.start()
+    assert up.wait(10)
+  thread.join(20)
 
 
 LIMITED = """

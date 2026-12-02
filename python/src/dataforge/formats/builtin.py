@@ -126,11 +126,17 @@ def _statedir() -> Fingerprint:
       with pool.build(0.5), pause.pausing(pause.Backoff()) as pauses:
         for one in pauses.values():
           _ = one.remaining()
-        with pause.sessions(1):
-          slots = pause.slots(Channel.CLAUDE)
-          lease = None if slots is None else slots.take()
+        with pause.sessions(1, issuing=1):
+          leases = [
+            slots.take()
+            for slots in (
+              pause.slots(Channel.CLAUDE),
+              pause.issuing_slots(Channel.CLAUDE),
+            )
+            if slots is not None
+          ]
           facts.update(tree(state))
-          if lease is not None:
+          for lease in leases:
             lease.release()
     return facts
 
@@ -248,7 +254,7 @@ FORMATS: tuple[Format, ...] = (
   ),
   Format(
     "dataforge.statedir",
-    1,
+    2,
     _statedir,
     (
       "the state directory, its layout and its leases (dataforge.statedir,"

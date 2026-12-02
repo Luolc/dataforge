@@ -20,6 +20,7 @@ import contextvars
 import http.server
 import os
 from pathlib import Path
+import random
 import signal
 import socket as sockets
 import socketserver
@@ -34,6 +35,7 @@ from dataforge.gateway.channels import Channel, DRAINED, MAX_BODY
 from dataforge.gateway.pause import (
   active,
   check_cut,
+  issuing_slots,
   LAUNCHER_FAILURE,
   Pause,
   QUOTA_REFUSAL,
@@ -59,6 +61,34 @@ _LAUNCH = {
 PROXY = "dataforge.gateway.proxy"
 # How long the launcher gets to end its client and the session on SIGTERM.
 END_S = 30.0
+# How long `serve` waits by default for the proxy to listen, from each start of
+# the launcher: longer than redcoast-client takes at worst to give up on a
+# session, about 96 seconds once it retries on its own (3 tries of 30 seconds
+# and 2 waits of at most 2 and 4; redcoast `session/client.go` at 83df15f,
+# merged and not yet released, read on 2026-12-02), so that the launcher's own
+# failure, which `serve` may retry, ends a start rather than this wait, which
+# also ends a session the launcher may still get.
+LISTEN_S = 120.0
+# redcoast-client starts a line with this, and exits with `LAUNCHER_FAILURE`,
+# when its request for a session failed other than by the gateway's refusal:
+# it could not reach the gateway, gave up waiting for its answer, could not
+# read it, or got an answer that is neither a session nor a refusal, such as a
+# status 401 or 503 (redcoast v0.1.27, `cmd/redcoast-client/main.go` and
+# `session/client.go`, read on 2026-12-02). The gateway may still have issued
+# the session, so a launcher that printed it starts again only a few times.
+NO_SESSION = "redcoast-client: no session from the gateway"
+# How many times a launcher starts again after `NO_SESSION`, and the range of
+# seconds it waits first, each time drawn anew, so that launchers that failed
+# at once do not ask again at once. A session `serve` does not get then costs
+# it at most three times the launcher's own limit plus 2 x 20 seconds of
+# launching and rest, the wait for an issuing slot before each start not
+# counted: about 70 seconds with a limit of 10 (redcoast v0.1.27,
+# `session/client.go`, read on 2026-12-02), and about 330 with one of 96 once
+# the launcher retries on its own (`LISTEN_S`), each start then asking the
+# gateway up to three times. The starts are few so that the two retries
+# together stay short and leave few idle sessions behind.
+NO_SESSION_RETRIES = 2
+NO_SESSION_REST_S = (5.0, 20.0)
 
 
 def read_config(path: Path) -> dict[str, str]:
@@ -133,7 +163,7 @@ def serve(
   address: str | None = None,
   spend: Spend | None = None,
   ledger: Path | None = None,
-  timeout: float = 60.0,
+  timeout: float = LISTEN_S,
 ) -> Generator[Path]:
   """Serve one gateway session on a Unix socket for the length of the block.
 
@@ -144,10 +174,14 @@ def serve(
   launcher's and the proxy's stderr are copied to this process's line by line.
 
   Inside `sessions`, it first waits for a free slot of its channel on the
-  machine. Inside `pausing`, it shares its channel's pause: it starts once no
-  pause is under way, and when the gateway refuses the session for its quota,
-  the refusal pauses the channel and the proxy starts again once the pause is
-  over.
+  machine, and each start of the launcher waits for a free slot of the
+  sessions being issued, held until the proxy listens or the launcher exits.
+  Inside `pausing`, it shares its channel's pause: it starts once no pause is
+  under way, and when the gateway refuses the session for its quota, the
+  refusal pauses the channel and the proxy starts again once the pause is
+  over. A launcher that got no session (`NO_SESSION`) starts again up to
+  `NO_SESSION_RETRIES` times, each after a rest drawn from
+  `NO_SESSION_REST_S`.
 
   With `spend`, once the cap ends the session, this process answers every
   request on the socket with 403 until the block ends; for a moment while it
@@ -159,7 +193,8 @@ def serve(
     address: The gateway's address, instead of the channel's file's.
     spend: The session's cap, or None.
     ledger: Where the proxy writes down each model call's reply, or None.
-    timeout: How long to wait for the socket.
+    timeout: How long to wait for the socket, from each start of the
+      launcher.
 
   Yields:
     The socket, once it accepts connections.
@@ -168,8 +203,9 @@ def serve(
     QuotaError: The gateway refused the session for its quota outside
       `pausing`; the pause stopped; or the block's calls were paused `CUT_S`
       or longer and the pause is still under way as it ends.
-    RuntimeError: The proxy stopped before it listened, did not listen in
-      time, or left a process behind.
+    RuntimeError: The proxy stopped before it listened (when the launcher got
+      no session, once it started again `NO_SESSION_RETRIES` times), did not
+      listen in time, or left a process behind.
   """  # noqa: DOC502
   slots = channel_slots(channel)
   slot = None if slots is None else slots.take()
@@ -231,19 +267,21 @@ class _Launch:
     self._watch: threading.Thread | None = None
 
   def start(self, timeout: float) -> None:
+    retries = 0
     while True:
       stopping.check()
       if self.pause is not None:
         _ = self.pause.wait()
         if (why := self.pause.stopped()) is not None:
           raise QuotaError(why)
-      process, stderr = self._launch()
-      self.process, self.stderr = process, stderr
-      try:
-        listening = _listening(process, self.socket, timeout)
-      except BaseException:
-        self.end()
-        raise
+      with _issuing(self.channel):
+        process, stderr = self._launch()
+        self.process, self.stderr = process, stderr
+        try:
+          listening = _listening(process, self.socket, timeout)
+        except BaseException:
+          self.end()
+          raise
       if listening:
         # In this context, so that the watch's `_stop` sees the stop of the
         # call it serves, as `end` does.
@@ -255,9 +293,13 @@ class _Launch:
         self._watch.start()
         return
       self.end()
-      refusal = (
-        stderr.refusal if process.returncode == LAUNCHER_FAILURE else None
-      )
+      failed = process.returncode == LAUNCHER_FAILURE
+      if failed and stderr.no_session and retries < NO_SESSION_RETRIES:
+        retries += 1
+        _rest(random.uniform(*NO_SESSION_REST_S))
+        self._ended.clear()
+        continue
+      refusal = stderr.refusal if failed else None
       if refusal is None:
         raise RuntimeError(f"model proxy exited with {process.returncode}")
       if self.pause is None:
@@ -353,12 +395,14 @@ class _Launch:
 @final
 class _Stderr(threading.Thread):
   # Copies a launcher's stderr, which its proxy shares, to this process's line
-  # by line, and keeps the quota refusal it finds.
+  # by line, and keeps the quota refusal it finds and whether it found
+  # `NO_SESSION`.
 
   def __init__(self, stream: IO[bytes]):
     super().__init__(daemon=True)
     self.stream = stream
     self.refusal: str | None = None
+    self.no_session = False
     self.drained = threading.Event()
     self.start()
 
@@ -370,6 +414,8 @@ class _Stderr(threading.Thread):
         _ = sys.stderr.write(text)
         if text.startswith(QUOTA_REFUSAL):
           self.refusal = text.strip()
+        elif text.startswith(NO_SESSION):
+          self.no_session = True
         elif text.startswith(DRAINED):
           self.drained.set()
 
@@ -439,6 +485,30 @@ def holders(socket: Path) -> list[int]:
       if os.fsencode(socket) in args:
         pids.append(int(entry.name))
   return pids
+
+
+@contextlib.contextmanager
+def _issuing(channel: Channel) -> Generator[None]:
+  # Holds a slot of the channel's sessions being issued inside `sessions`.
+  slots = issuing_slots(channel)
+  slot = None if slots is None else slots.take()
+  try:
+    yield
+  finally:
+    if slot is not None:
+      slot.release()
+
+
+def _rest(seconds: float) -> None:
+  # Waits before a launcher that got no session starts again; raises Stopped
+  # once the stop of the call this thread runs is set.
+  _ = sys.stderr.write(
+    f"gateway: no session, starting again in {seconds:.0f}s\n"
+  )
+  deadline = time.monotonic() + seconds
+  while (left := deadline - time.monotonic()) > 0:
+    stopping.check()
+    time.sleep(min(left, stopping.POLL_S))
 
 
 def _connectable(path: Path) -> bool:
