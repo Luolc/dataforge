@@ -311,6 +311,14 @@ def test_a_quota_refusal_outside_pausing_fails_the_trials_setup(
     (QUOTA, 1),
     ("redcoast-client: no session", 3),
     (NO_SESSION, 1),
+    # A newer launcher's line before it tries again itself, and its exit on a
+    # signal that came before its client started.
+    (
+      "redcoast-client: session socket unavailable: timeout; trying again in"
+      " 1.4s",
+      3,
+    ),
+    ("redcoast-client: terminated received before claude started", 143),
   ],
 )
 def test_other_failures_of_the_launcher_are_errors(

@@ -61,6 +61,14 @@ _LAUNCH = {
 PROXY = "dataforge.gateway.proxy"
 # How long the launcher gets to end its client and the session on SIGTERM.
 END_S = 30.0
+# How long `serve` waits by default for the proxy to listen, from each start of
+# the launcher: longer than redcoast-client takes at worst to give up on a
+# session, about 96 seconds once it retries on its own (3 tries of 30 seconds
+# and 2 waits of at most 2 and 4; redcoast `session/client.go` at 83df15f,
+# merged and not yet released, read on 2026-12-02), so that the launcher's own
+# failure, which `serve` may retry, ends a start rather than this wait, which
+# also ends a session the launcher may still get.
+LISTEN_S = 120.0
 # redcoast-client starts a line with this, and exits with `LAUNCHER_FAILURE`,
 # when its request for a session failed other than by the gateway's refusal:
 # it could not reach the gateway, gave up waiting for its answer, could not
@@ -72,11 +80,13 @@ NO_SESSION = "redcoast-client: no session from the gateway"
 # How many times a launcher starts again after `NO_SESSION`, and the range of
 # seconds it waits first, each time drawn anew, so that launchers that failed
 # at once do not ask again at once. A session `serve` does not get then costs
-# it at most three times the launcher's own limit (10 seconds in redcoast
-# v0.1.27, `session/client.go`, read on 2026-12-02) plus 2 x 20 seconds of
+# it at most three times the launcher's own limit plus 2 x 20 seconds of
 # launching and rest, the wait for an issuing slot before each start not
-# counted; the starts are few so that this stays short where the launcher
-# retries on its own and its limit is longer.
+# counted: about 70 seconds with a limit of 10 (redcoast v0.1.27,
+# `session/client.go`, read on 2026-12-02), and about 330 with one of 96 once
+# the launcher retries on its own (`LISTEN_S`), each start then asking the
+# gateway up to three times. The starts are few so that the two retries
+# together stay short and leave few idle sessions behind.
 NO_SESSION_RETRIES = 2
 NO_SESSION_REST_S = (5.0, 20.0)
 
@@ -153,7 +163,7 @@ def serve(
   address: str | None = None,
   spend: Spend | None = None,
   ledger: Path | None = None,
-  timeout: float = 60.0,
+  timeout: float = LISTEN_S,
 ) -> Generator[Path]:
   """Serve one gateway session on a Unix socket for the length of the block.
 
@@ -183,7 +193,8 @@ def serve(
     address: The gateway's address, instead of the channel's file's.
     spend: The session's cap, or None.
     ledger: Where the proxy writes down each model call's reply, or None.
-    timeout: How long to wait for the socket.
+    timeout: How long to wait for the socket, from each start of the
+      launcher.
 
   Yields:
     The socket, once it accepts connections.
