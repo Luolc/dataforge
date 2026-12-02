@@ -12,7 +12,8 @@ such 429s keep coming (`Backoff`), since the gateway rests that account and the
 call, sent again, goes through another. A session the gateway refuses
 for its quota pauses the channel too. The other channel's calls go on. Inside
 `sessions`, at most a given number of proxies of each channel run at once on
-the machine, counted in leases (`dataforge.leases`) of the state directory.
+the machine, and at most another number of them wait for the gateway to issue
+their session, counted in leases (`dataforge.leases`) of the state directory.
 """
 
 from collections.abc import Callable, Generator, Mapping
@@ -67,6 +68,13 @@ LAPSE_S = 900.0
 POLL_S = 1.0
 # What began a pause or last made it longer.
 PauseCause = typing.Literal["429", "quota"]
+# How many proxies of each channel `sessions` lets wait at once for the gateway
+# to issue their session. The gateway writes each session it issues under the
+# one lock of its database, and a launcher gives up on its session after 10
+# seconds (redcoast v0.1.27, `session/store.go` and `session/client.go`, read
+# on 2026-12-02). Of sessions asked for 10 to 12 at a time from one machine,
+# 4% got none, and of 13 to 18, 19%.
+ISSUING = 4
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -560,10 +568,11 @@ def _recovery(refusal: str) -> float | None:
 
 @dataclass(frozen=True, slots=True)
 class Slots:
-  """The gateway sessions a channel's proxies hold on the machine, capped.
+  """The gateway sessions a channel's proxies hold, or wait for, capped.
 
   Attributes:
-    leases: One lease per session held, in whatever process.
+    leases: One lease per session held or waited for, in whatever process of
+      the machine.
     limit: The most at once.
   """
 
@@ -571,7 +580,7 @@ class Slots:
   limit: int
 
   def take(self) -> Lease:
-    """Hold a session's slot, waiting until fewer than `limit` are held.
+    """Hold a slot, waiting until fewer than `limit` are held.
 
     Returns:
       The slot, held until it is released or its process ends.
@@ -581,6 +590,7 @@ class Slots:
 
 _active: dict[Channel, Pause] = {}
 _slots: dict[Channel, Slots] = {}
+_issuing: dict[Channel, Slots] = {}
 
 
 @contextlib.contextmanager
@@ -617,28 +627,36 @@ def pausing(
 
 
 @contextlib.contextmanager
-def sessions(limit: int) -> Generator[None]:
+def sessions(limit: int, *, issuing: int = ISSUING) -> Generator[None]:
   """Let at most `limit` proxies of each channel run on the machine.
 
   Each proxy holds one gateway session, and the gateway caps how many of each
   channel a machine holds at once. The proxies `serve` starts in the block
   count, with those of every other process of the machine inside `sessions`,
   in `sessions/<channel>/` of the state directory; a session of a process that
-  ended, killed too, no longer counts.
+  ended, killed too, no longer counts. Of them, at most `issuing` of each
+  channel wait at once for the gateway to issue their session, from the start
+  of their launcher until their proxy listens or the launcher exits, counted
+  the same way in `issuing/<channel>/`.
 
   Args:
     limit: The most at once, per channel; processes that give different
       limits each keep to their own.
+    issuing: The most waiting for their session at once, per channel; kept as
+      `limit` is.
 
   Yields:
-    Nothing; the block runs under the limit.
+    Nothing; the block runs under the limits.
   """
-  root = state_dir() / "sessions"
-  _slots.update({c: Slots(Leases(root / c.value), limit) for c in Channel})
+  root = state_dir()
+  for c in Channel:
+    _slots[c] = Slots(Leases(root / "sessions" / c.value), limit)
+    _issuing[c] = Slots(Leases(root / "issuing" / c.value), issuing)
   try:
     yield
   finally:
     _slots.clear()
+    _issuing.clear()
 
 
 def active(channel: Channel) -> Pause | None:
@@ -663,6 +681,18 @@ def slots(channel: Channel) -> Slots | None:
     The slots, or None.
   """
   return _slots.get(channel)
+
+
+def issuing_slots(channel: Channel) -> Slots | None:
+  """Return the slots `sessions` gives a channel's sessions being issued.
+
+  Args:
+    channel: The channel.
+
+  Returns:
+    The slots, or None outside `sessions`.
+  """
+  return _issuing.get(channel)
 
 
 def check_cut(pause: Pause, paused_s: float) -> None:

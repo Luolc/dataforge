@@ -1,11 +1,16 @@
 {
   "format": "dataforge.statedir",
-  "version": 1,
+  "version": 2,
   "facts": {
     "builds": "directory",
     "builds/.lock": "file",
     "builds/lease-*": "holds 1",
     "default": "~/.local/state/dataforge",
+    "issuing": "directory",
+    "issuing/CLAUDE": "directory",
+    "issuing/CLAUDE/.lock": "file",
+    "issuing/CLAUDE/lease-*": "holds 1",
+    "issuing/CODEX": "directory",
     "memory": "directory",
     "memory/.lock": "file",
     "memory/lease-*": "holds 512",
