@@ -8,7 +8,6 @@ and the slots are those of every process of the machine, and a killed
 process's slot is given back.
 """
 
-from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import fcntl
 from http.server import BaseHTTPRequestHandler
@@ -598,20 +597,45 @@ def test_at_most_issuing_launchers_of_the_machine_get_a_session_at_once(
   config = launcher.root / "config"
   args = [str(launcher.path), str(config), str(socket_dir / "other")]
 
+  up: list[int] = []
+
   def start(n: int) -> None:
     with serve(Channel.CLAUDE, socket_dir / str(n) / "model.sock"):
-      pass
+      up.append(n)
 
+  # Daemon threads, joined with a timeout, so that a slot never given back
+  # fails the test instead of hanging it.
+  threads = [
+    threading.Thread(target=start, args=(n,), daemon=True) for n in range(2)
+  ]
   with sessions(100, issuing=2), holding(ISSUING, *args) as other:
     assert other.stdin is not None
     _ = other.stdin.write("go\n")
     other.stdin.flush()
-    with ThreadPoolExecutor() as pool:
-      _ = list(pool.map(start, range(2)))
+    for thread in threads:
+      thread.start()
+    for thread in threads:
+      thread.join(30)
     other.stdin.close()
     assert other.wait(60) == 0
+  assert sorted(up) == [0, 1]
   assert len(launcher.launches()) == 4
   assert launcher.issuing_at_most() == 2
+
+
+def test_a_start_that_raised_gives_its_issuing_slot_back(
+  launcher: Launcher, socket_dir: Path
+):
+  launcher.write("http://127.0.0.1:9", issue=5)
+  with sessions(100, issuing=1):
+    with (
+      pytest.raises(RuntimeError, match="not listening"),
+      serve(Channel.CLAUDE, socket_dir / "model.sock", timeout=1),
+    ):
+      pass
+    slots = pause.issuing_slots(Channel.CLAUDE)
+    assert slots is not None
+    assert slots.leases.held() == []
 
 
 @pytest.mark.usefixtures("launcher")

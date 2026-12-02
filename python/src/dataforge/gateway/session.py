@@ -63,18 +63,20 @@ PROXY = "dataforge.gateway.proxy"
 END_S = 30.0
 # redcoast-client starts a line with this, and exits with `LAUNCHER_FAILURE`,
 # when its request for a session failed other than by the gateway's refusal:
-# it could not reach the gateway, gave up waiting for its answer, or could not
-# read it (redcoast v0.1.27, `cmd/redcoast-client/main.go`, read on
-# 2026-12-02). The gateway may still have issued the session, so a launcher
-# that printed it starts again only a few times.
+# it could not reach the gateway, gave up waiting for its answer, could not
+# read it, or got an answer that is neither a session nor a refusal, such as a
+# status 401 or 503 (redcoast v0.1.27, `cmd/redcoast-client/main.go` and
+# `session/client.go`, read on 2026-12-02). The gateway may still have issued
+# the session, so a launcher that printed it starts again only a few times.
 NO_SESSION = "redcoast-client: no session from the gateway"
 # How many times a launcher starts again after `NO_SESSION`, and the range of
 # seconds it waits first, each time drawn anew, so that launchers that failed
 # at once do not ask again at once. A session `serve` does not get then costs
 # it at most three times the launcher's own limit (10 seconds in redcoast
-# v0.1.27, `session/client.go`, read on 2026-12-02) plus 2 x 20 seconds; the
-# starts are few so that this stays short where the launcher retries on its
-# own and its limit is longer.
+# v0.1.27, `session/client.go`, read on 2026-12-02) plus 2 x 20 seconds of
+# launching and rest, the wait for an issuing slot before each start not
+# counted; the starts are few so that this stays short where the launcher
+# retries on its own and its limit is longer.
 NO_SESSION_RETRIES = 2
 NO_SESSION_REST_S = (5.0, 20.0)
 

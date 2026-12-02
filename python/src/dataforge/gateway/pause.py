@@ -72,8 +72,9 @@ PauseCause = typing.Literal["429", "quota"]
 # to issue their session. The gateway writes each session it issues under the
 # one lock of its database, and a launcher gives up on its session after 10
 # seconds (redcoast v0.1.27, `session/store.go` and `session/client.go`, read
-# on 2026-12-02). Of sessions asked for 10 to 12 at a time from one machine,
-# 4% got none, and of 13 to 18, 19%.
+# on 2026-12-02). From 2026-12-01 to 2026-12-02, of the trials one machine
+# started while 10 to 12 sessions were asked for from it within 10 seconds
+# either way, 4.1% failed for want of a session, and while 13 to 18 were, 19%.
 ISSUING = 4
 
 
